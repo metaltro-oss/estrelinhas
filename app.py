@@ -1,5 +1,6 @@
-import os
 from datetime import datetime
+import gspread
+from google.oauth2.service_account import Credentials
 import pandas as pd
 import streamlit as st
 
@@ -9,8 +10,7 @@ st.set_page_config(
     layout="centered",
 )
 
-PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_EXCEL = os.path.join(PASTA_BASE, "Sistema_Estrelinhas.xlsx")
+SPREADSHEET_ID = "1Gv9qqJ5jBGRyTMKOk_2iNxt_OPqkvC0k"
 ADMIN_USER = "Prof. Sérgio"
 
 CATEGORIAS_PADRAO = [
@@ -21,92 +21,89 @@ CATEGORIAS_PADRAO = [
     "Cooperação",
 ]
 
-
-def salvar_planilha(
-    df_alunos: pd.DataFrame,
-    df_prof: pd.DataFrame,
-    df_hist: pd.DataFrame,
-    df_turmas: pd.DataFrame,
-    df_cat: pd.DataFrame,
-) -> None:
-    with pd.ExcelWriter(ARQUIVO_EXCEL, engine="openpyxl") as writer:
-        df_alunos.to_excel(writer, sheet_name="Alunos", index=False)
-        df_prof.to_excel(writer, sheet_name="Professores", index=False)
-        df_hist.to_excel(writer, sheet_name="Historico", index=False)
-        df_turmas.to_excel(writer, sheet_name="Turmas", index=False)
-        df_cat.to_excel(writer, sheet_name="Categorias", index=False)
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
 
 
-def criar_planilha_padrao() -> None:
-    df_alunos = pd.DataFrame(
-        [
-            {"RA": "1001", "Nome": "Ana Clara", "Turma": "9º Ano A", "Estrelas": 2},
-            {"RA": "1002", "Nome": "Lucas Gabriel", "Turma": "9º Ano A", "Estrelas": 0},
-            {"RA": "1003", "Nome": "Mariana Souza", "Turma": "1º Ano EM", "Estrelas": 4},
-            {"RA": "1004", "Nome": "Pedro Henrique", "Turma": "1º Ano EM", "Estrelas": 1},
-        ]
-    )
-    df_prof = pd.DataFrame(
-        [
-            {"Nome": ADMIN_USER, "PIN": "1234"},
-            {"Nome": "Coordenação", "PIN": "9999"},
-        ]
-    )
-    df_hist = pd.DataFrame(
-        [
-            {
-                "Data": "16/12/2026 09:00",
-                "RA": "1003",
-                "Aluno": "Mariana Souza",
-                "Turma": "1º Ano EM",
-                "Professor": ADMIN_USER,
-                "Motivo": "Cooperação",
-                "Quantidade": 4,
-            }
-        ]
-    )
-    df_turmas = pd.DataFrame([{"Turma": "9º Ano A"}, {"Turma": "1º Ano EM"}])
-    df_cat = pd.DataFrame([{"Categoria": c} for c in CATEGORIAS_PADRAO])
-    salvar_planilha(df_alunos, df_prof, df_hist, df_turmas, df_cat)
+@st.cache_resource
+def get_gspread_client():
+    creds_info = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
+    return gspread.authorize(creds)
 
 
-def carregar_planilha():
-    if not os.path.exists(ARQUIVO_EXCEL):
-        criar_planilha_padrao()
+def get_or_create_worksheet(spreadsheet, title: str, headers: list[str]):
+    try:
+        ws = spreadsheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=title, rows=200, cols=max(len(headers), 5))
+        ws.append_row(headers)
+        return ws
 
-    xls = pd.ExcelFile(ARQUIVO_EXCEL, engine="openpyxl")
-    abas = xls.sheet_names
+    existing = ws.get_all_values()
+    if not existing:
+        ws.append_row(headers)
+    return ws
 
-    df_alunos = (
-        pd.read_excel(xls, sheet_name="Alunos", dtype={"RA": str})
-        if "Alunos" in abas
-        else pd.DataFrame(columns=["RA", "Nome", "Turma", "Estrelas"])
+
+def ler_aba_df(ws, headers: list[str]) -> pd.DataFrame:
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return pd.DataFrame(columns=headers)
+
+    cols = rows[0]
+    data_rows = rows[1:]
+    normalizadas = []
+    for r in data_rows:
+        if not any(c.strip() for c in r):
+            continue
+        padded = r + [""] * max(0, len(cols) - len(r))
+        normalizadas.append(padded[: len(cols)])
+
+    if not normalizadas:
+        return pd.DataFrame(columns=headers)
+
+    df = pd.DataFrame(normalizadas, columns=cols)
+    for h in headers:
+        if h not in df.columns:
+            df[h] = ""
+    return df[headers]
+
+
+def escrever_aba_df(ws, headers: list[str], df: pd.DataFrame) -> None:
+    if df.empty:
+        linhas = [headers]
+    else:
+        df_out = df[headers].fillna("")
+        linhas = [headers] + df_out.astype(str).values.tolist()
+    ws.clear()
+    ws.update(range_name="A1", values=linhas)
+
+
+def carregar_dados_sheets():
+    client = get_gspread_client()
+    sh = client.open_by_key(SPREADSHEET_ID)
+
+    ws_alunos = get_or_create_worksheet(sh, "Alunos", ["RA", "Nome", "Turma", "Estrelas"])
+    ws_prof = get_or_create_worksheet(sh, "Professores", ["Nome", "PIN"])
+    ws_hist = get_or_create_worksheet(
+        sh, "Historico", ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"]
     )
-    df_prof = (
-        pd.read_excel(xls, sheet_name="Professores", dtype={"PIN": str})
-        if "Professores" in abas
-        else pd.DataFrame(columns=["Nome", "PIN"])
+    ws_turmas = get_or_create_worksheet(sh, "Turmas", ["Turma"])
+    ws_cat = get_or_create_worksheet(sh, "Categorias", ["Categoria"])
+
+    df_alunos = ler_aba_df(ws_alunos, ["RA", "Nome", "Turma", "Estrelas"])
+    df_prof = ler_aba_df(ws_prof, ["Nome", "PIN"])
+    df_hist = ler_aba_df(
+        ws_hist, ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"]
     )
-    df_hist = (
-        pd.read_excel(xls, sheet_name="Historico", dtype={"RA": str})
-        if "Historico" in abas
-        else pd.DataFrame(columns=["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"])
-    )
-    df_turmas = (
-        pd.read_excel(xls, sheet_name="Turmas")
-        if "Turmas" in abas
-        else pd.DataFrame(columns=["Turma"])
-    )
-    df_cat = (
-        pd.read_excel(xls, sheet_name="Categorias")
-        if "Categorias" in abas
-        else pd.DataFrame([{"Categoria": c} for c in CATEGORIAS_PADRAO])
-    )
+    df_turmas = ler_aba_df(ws_turmas, ["Turma"])
+    df_cat = ler_aba_df(ws_cat, ["Categoria"])
 
     if not df_alunos.empty:
-        df_alunos["RA"] = (
-            df_alunos["RA"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-        )
+        df_alunos["RA"] = df_alunos["RA"].astype(str).str.strip()
         df_alunos["Nome"] = df_alunos["Nome"].astype(str).str.strip()
         df_alunos["Turma"] = df_alunos["Turma"].astype(str).str.strip()
         df_alunos["Estrelas"] = (
@@ -115,53 +112,56 @@ def carregar_planilha():
 
     if not df_prof.empty:
         df_prof["Nome"] = df_prof["Nome"].astype(str).str.strip()
-        df_prof["PIN"] = (
-            df_prof["PIN"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-        )
+        df_prof["PIN"] = df_prof["PIN"].astype(str).str.strip()
 
     if not df_hist.empty:
-        df_hist["RA"] = (
-            df_hist["RA"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
-        )
+        df_hist["RA"] = df_hist["RA"].astype(str).str.strip()
         df_hist["Quantidade"] = (
             pd.to_numeric(df_hist["Quantidade"], errors="coerce").fillna(0).astype(int)
         )
 
     turmas_set = set()
-    if not df_turmas.empty and "Turma" in df_turmas.columns:
+    if not df_turmas.empty:
         turmas_set.update(df_turmas["Turma"].dropna().astype(str).str.strip().tolist())
-    if not df_alunos.empty and "Turma" in df_alunos.columns:
+    if not df_alunos.empty:
         turmas_set.update(df_alunos["Turma"].dropna().astype(str).str.strip().tolist())
     turmas_set.discard("")
     df_turmas = pd.DataFrame([{"Turma": t} for t in sorted(turmas_set)])
 
-    if df_cat.empty or "Categoria" not in df_cat.columns:
-        df_cat = pd.DataFrame([{"Categoria": c} for c in CATEGORIAS_PADRAO])
-    else:
-        cats = [
-            c for c in df_cat["Categoria"].dropna().astype(str).str.strip().tolist() if c
-        ]
-        df_cat = pd.DataFrame([{"Categoria": c} for c in (cats if cats else CATEGORIAS_PADRAO)])
+    cats = (
+        [c for c in df_cat["Categoria"].dropna().astype(str).str.strip().tolist() if c]
+        if not df_cat.empty
+        else []
+    )
+    if not cats:
+        cats = list(CATEGORIAS_PADRAO)
+        df_cat = pd.DataFrame([{"Categoria": c} for c in cats])
+        escrever_aba_df(ws_cat, ["Categoria"], df_cat)
 
-    return df_alunos, df_prof, df_hist, df_turmas, df_cat
+    worksheets = {
+        "alunos": ws_alunos,
+        "prof": ws_prof,
+        "hist": ws_hist,
+        "turmas": ws_turmas,
+        "cat": ws_cat,
+    }
+    return df_alunos, df_prof, df_hist, df_turmas, df_cat, worksheets
 
 
 try:
-    df_alunos, df_prof, df_hist, df_turmas, df_cat = carregar_planilha()
-except PermissionError:
+    df_alunos, df_prof, df_hist, df_turmas, df_cat, ws_map = carregar_dados_sheets()
+except Exception as e:
     st.error(
-        f"Não foi possível acessar '{ARQUIVO_EXCEL}'. "
-        "Feche o arquivo no Excel caso ele esteja aberto e tente novamente."
+        "Erro ao conectar com o Google Sheets. Verifique os Secrets (`gcp_service_account`) "
+        "e se a planilha está compartilhada com o e-mail da Service Account."
     )
+    st.exception(e)
     st.stop()
 
 lista_turmas = df_turmas["Turma"].tolist() if not df_turmas.empty else []
-lista_categorias = (
-    df_cat["Categoria"].tolist() if not df_cat.empty else list(CATEGORIAS_PADRAO)
-)
+lista_categorias = df_cat["Categoria"].tolist() if not df_cat.empty else list(CATEGORIAS_PADRAO)
 
 st.title("⭐ Quadro de Estrelinhas")
-st.caption(f"Planilha ativa: `{ARQUIVO_EXCEL}`")
 
 aba_aluno, aba_prof = st.tabs(["🎓 Área do Aluno (Consulta por RA)", "🔐 Área do Professor"])
 
@@ -184,10 +184,10 @@ with aba_aluno:
         col_b1, col_b2 = st.columns([2, 1])
         with col_b1:
             consultar = st.form_submit_button(
-                "Consultar meu painel", type="primary", use_container_width=True
+                "Consultar meu painel", type="primary", width="stretch"
             )
         with col_b2:
-            limpar = st.form_submit_button("Limpar", use_container_width=True)
+            limpar = st.form_submit_button("Limpar", width="stretch")
 
     if limpar:
         st.session_state.ra_consultado = ""
@@ -239,14 +239,14 @@ with aba_aluno:
                             .sort_values("Estrelas", ascending=False)
                         )
                         st.write("**Resumo por Categoria:**")
-                        st.dataframe(resumo_cat, use_container_width=True, hide_index=True)
+                        st.dataframe(resumo_cat, width="stretch", hide_index=True)
 
                         st.write("**Histórico Detalhado:**")
                         st.dataframe(
                             hist_aluno[["Data", "Motivo", "Quantidade", "Professor"]].rename(
                                 columns={"Motivo": "Categoria"}
                             ),
-                            use_container_width=True,
+                            width="stretch",
                             hide_index=True,
                         )
                     else:
@@ -359,7 +359,7 @@ with aba_prof:
                         placeholder="Ex: Participação na feira de ciências",
                     )
 
-                if st.button("Salvar Lançamento", type="primary", use_container_width=True):
+                if st.button("Salvar Lançamento", type="primary", width="stretch"):
                     motivo_final = (
                         motivo_personalizado.strip()
                         if categoria_sel == "Outro (especificar)"
@@ -399,27 +399,30 @@ with aba_prof:
                             [df_hist, pd.DataFrame(novos_registros)], ignore_index=True
                         )
 
-                        try:
-                            salvar_planilha(df_alunos, df_prof, df_hist, df_turmas, df_cat)
-                            st.session_state.alunos_selecionados = []
-                            st.session_state.aviso_lancamento = (
-                                f"Já foi lançado: {int(qtd):+d} estrela(s) em **{motivo_final}** "
-                                f"para {len(escolhidos_rotulos)} aluno(s) ({agora})."
-                            )
-                            st.rerun()
-                        except PermissionError:
-                            st.error(
-                                "Feche o arquivo Sistema_Estrelinhas.xlsx no Excel para conseguir salvar."
-                            )
+                        escrever_aba_df(
+                            ws_map["alunos"], ["RA", "Nome", "Turma", "Estrelas"], df_alunos
+                        )
+                        escrever_aba_df(
+                            ws_map["hist"],
+                            ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"],
+                            df_hist,
+                        )
+
+                        st.session_state.alunos_selecionados = []
+                        st.session_state.aviso_lancamento = (
+                            f"Já foi lançado: {int(qtd):+d} estrela(s) em **{motivo_final}** "
+                            f"para {len(escolhidos_rotulos)} aluno(s) ({agora})."
+                        )
+                        st.rerun()
 
                 st.divider()
-                st.write(f"**Placar da Turma — {turma_lanc} (Direto da Planilha):**")
+                st.write(f"**Placar da Turma — {turma_lanc}:**")
                 if not alunos_lanc.empty:
                     st.dataframe(
                         alunos_lanc[["RA", "Nome", "Estrelas"]].sort_values(
                             "Estrelas", ascending=False
                         ),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
                 else:
@@ -452,7 +455,7 @@ with aba_prof:
                                 [df_turmas, pd.DataFrame([{"Turma": t_limpo}])],
                                 ignore_index=True,
                             ).sort_values("Turma")
-                            salvar_planilha(df_alunos, df_prof, df_hist, df_turmas, df_cat)
+                            escrever_aba_df(ws_map["turmas"], ["Turma"], df_turmas)
                             st.success(f"Turma '{t_limpo}' cadastrada!")
                             st.rerun()
 
@@ -500,7 +503,11 @@ with aba_prof:
                                     ]
                                 )
                                 df_alunos = pd.concat([df_alunos, novo_al], ignore_index=True)
-                                salvar_planilha(df_alunos, df_prof, df_hist, df_turmas, df_cat)
+                                escrever_aba_df(
+                                    ws_map["alunos"],
+                                    ["RA", "Nome", "Turma", "Estrelas"],
+                                    df_alunos,
+                                )
                                 st.success(f"Aluno '{n_limpo}' (RA: {r_limpo}) adicionado!")
                                 st.rerun()
 
@@ -553,8 +560,10 @@ with aba_prof:
                                     df_alunos = pd.concat(
                                         [df_alunos, pd.DataFrame(novos)], ignore_index=True
                                     )
-                                    salvar_planilha(
-                                        df_alunos, df_prof, df_hist, df_turmas, df_cat
+                                    escrever_aba_df(
+                                        ws_map["alunos"],
+                                        ["RA", "Nome", "Turma", "Estrelas"],
+                                        df_alunos,
                                     )
                                     st.success(f"{len(novos)} aluno(s) adicionado(s)!")
                                 if ignorados:
@@ -570,7 +579,7 @@ with aba_prof:
                         df_alunos[["RA", "Nome", "Turma", "Estrelas"]].sort_values(
                             ["Turma", "Nome"]
                         ),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
@@ -600,7 +609,7 @@ with aba_prof:
                                 [df_cat, pd.DataFrame([{"Categoria": c_limpo}])],
                                 ignore_index=True,
                             )
-                            salvar_planilha(df_alunos, df_prof, df_hist, df_turmas, df_cat)
+                            escrever_aba_df(ws_map["cat"], ["Categoria"], df_cat)
                             st.success(f"Categoria '{c_limpo}' adicionada!")
                             st.rerun()
 
@@ -640,7 +649,9 @@ with aba_prof:
                                 [df_prof, pd.DataFrame([{"Nome": np_limpo, "PIN": pp_limpo}])],
                                 ignore_index=True,
                             )
-                            salvar_planilha(df_alunos, df_prof, df_hist, df_turmas, df_cat)
+                            escrever_aba_df(
+                                ws_map["prof"], ["Nome", "PIN"], df_prof
+                            )
                             st.success(f"Professor '{np_limpo}' cadastrado!")
                             st.rerun()
 
@@ -649,5 +660,5 @@ with aba_prof:
                     df_prof_exibir = df_prof.copy()
                     df_prof_exibir["PIN"] = "••••"
                     st.dataframe(
-                        df_prof_exibir[["Nome", "PIN"]], use_container_width=True, hide_index=True
+                        df_prof_exibir[["Nome", "PIN"]], width="stretch", hide_index=True
                     )
