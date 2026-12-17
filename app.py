@@ -30,6 +30,14 @@ SCOPES = [
 @st.cache_resource
 def get_gspread_client():
     creds_info = dict(st.secrets["gcp_service_account"])
+    if "private_key" in creds_info:
+        creds_info["private_key"] = (
+            str(creds_info["private_key"])
+            .replace("\\r\\n", "\n")
+            .replace("\\n", "\n")
+            .replace("\r\n", "\n")
+            .strip()
+        )
     creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
     return gspread.authorize(creds)
 
