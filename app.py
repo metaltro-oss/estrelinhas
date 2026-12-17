@@ -12,6 +12,7 @@ st.set_page_config(
 
 SPREADSHEET_ID = "1la46YuODFqVPNIyg5-yuJGc-sJ6jooUy-7ToBW8nCs8"
 ADMIN_USER = "Prof. Sérgio"
+TTL_TESTE_SEGUNDOS = 15
 
 CATEGORIAS_PADRAO = [
     "Tema feito",
@@ -61,13 +62,13 @@ def ler_aba_df(ws, headers: list[str]) -> pd.DataFrame:
     if len(rows) <= 1:
         return pd.DataFrame(columns=headers)
 
-    cols = rows[0]
+    cols = [str(c).strip() for c in rows[0]]
     data_rows = rows[1:]
     normalizadas = []
     for r in data_rows:
-        if not any(c.strip() for c in r):
+        if not any(str(c).strip() for c in r):
             continue
-        padded = r + [""] * max(0, len(cols) - len(r))
+        padded = [str(c).strip() for c in r] + [""] * max(0, len(cols) - len(r))
         normalizadas.append(padded[: len(cols)])
 
     if not normalizadas:
@@ -90,9 +91,10 @@ def escrever_aba_df(ws, headers: list[str], df: pd.DataFrame) -> None:
     ws.update(range_name="A1", values=linhas)
 
 
-def carregar_dados_sheets():
+@st.cache_data(ttl=TTL_TESTE_SEGUNDOS, show_spinner="Carregando dados da planilha...")
+def carregar_dados_cached(_spreadsheet_id: str):
     client = get_gspread_client()
-    sh = client.open_by_key(SPREADSHEET_ID)
+    sh = client.open_by_key(_spreadsheet_id)
 
     ws_alunos = get_or_create_worksheet(sh, "Alunos", ["RA", "Nome", "Turma", "Estrelas"])
     ws_prof = get_or_create_worksheet(sh, "Professores", ["Nome", "PIN"])
@@ -121,6 +123,7 @@ def carregar_dados_sheets():
     if not df_prof.empty:
         df_prof["Nome"] = df_prof["Nome"].astype(str).str.strip()
         df_prof["PIN"] = df_prof["PIN"].astype(str).str.strip()
+        df_prof = df_prof[(df_prof["Nome"] != "") & (df_prof["PIN"] != "")].reset_index(drop=True)
 
     if not df_hist.empty:
         df_hist["RA"] = df_hist["RA"].astype(str).str.strip()
@@ -146,22 +149,29 @@ def carregar_dados_sheets():
         df_cat = pd.DataFrame([{"Categoria": c} for c in cats])
         escrever_aba_df(ws_cat, ["Categoria"], df_cat)
 
-    worksheets = {
-        "alunos": ws_alunos,
-        "prof": ws_prof,
-        "hist": ws_hist,
-        "turmas": ws_turmas,
-        "cat": ws_cat,
+    return df_alunos, df_prof, df_hist, df_turmas, df_cat
+
+
+def obter_worksheets():
+    client = get_gspread_client()
+    sh = client.open_by_key(SPREADSHEET_ID)
+    return {
+        "alunos": get_or_create_worksheet(sh, "Alunos", ["RA", "Nome", "Turma", "Estrelas"]),
+        "prof": get_or_create_worksheet(sh, "Professores", ["Nome", "PIN"]),
+        "hist": get_or_create_worksheet(
+            sh, "Historico", ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"]
+        ),
+        "turmas": get_or_create_worksheet(sh, "Turmas", ["Turma"]),
+        "cat": get_or_create_worksheet(sh, "Categorias", ["Categoria"]),
     }
-    return df_alunos, df_prof, df_hist, df_turmas, df_cat, worksheets
 
 
 try:
-    df_alunos, df_prof, df_hist, df_turmas, df_cat, ws_map = carregar_dados_sheets()
+    df_alunos, df_prof, df_hist, df_turmas, df_cat = carregar_dados_cached(SPREADSHEET_ID)
 except Exception as e:
     st.error(
-        "Erro ao conectar com o Google Sheets. Verifique os Secrets (`gcp_service_account`) "
-        "e se a planilha está compartilhada com o e-mail da Service Account."
+        "Erro ao conectar com o Google Sheets. Verifique os Secrets (`gcp_service_account`), "
+        "a cota da API ou se a planilha está compartilhada com o e-mail da Service Account."
     )
     st.exception(e)
     st.stop()
@@ -170,6 +180,7 @@ lista_turmas = df_turmas["Turma"].tolist() if not df_turmas.empty else []
 lista_categorias = df_cat["Categoria"].tolist() if not df_cat.empty else list(CATEGORIAS_PADRAO)
 
 st.title("⭐ Quadro de Estrelinhas")
+st.caption(f"Modo de teste: cache de leitura a cada {TTL_TESTE_SEGUNDOS}s.")
 
 aba_aluno, aba_prof = st.tabs(["🎓 Área do Aluno (Consulta por RA)", "🔐 Área do Professor"])
 
@@ -272,21 +283,54 @@ with aba_prof:
         st.session_state.aviso_lancamento = None
     if "alunos_selecionados" not in st.session_state:
         st.session_state.alunos_selecionados = []
+    if "msg_cadastro_prof" not in st.session_state:
+        st.session_state.msg_cadastro_prof = None
 
     if st.session_state.prof_logado is None:
         st.subheader("Acesso do Professor")
-        pin = st.text_input("Digite seu PIN:", type="password")
 
-        if st.button("Entrar", type="primary"):
-            if not df_prof.empty:
-                match = df_prof[df_prof["PIN"] == pin.strip()]
-                if not match.empty:
-                    st.session_state.prof_logado = str(match.iloc[0]["Nome"]).strip()
-                    st.rerun()
-                else:
-                    st.error("PIN inválido.")
-            else:
-                st.error("Nenhum professor cadastrado.")
+        if df_prof.empty:
+            st.info(
+                f"Nenhum professor cadastrado na planilha ainda. "
+                f"Você pode cadastrar o primeiro acesso abaixo como **{ADMIN_USER}** para liberar a aba de Cadastros."
+            )
+            with st.form("form_primeiro_admin"):
+                nome_admin = st.text_input("Nome do professor:", value=ADMIN_USER)
+                pin_admin = st.text_input("Crie um PIN / senha de acesso:", type="password")
+                criar_admin = st.form_submit_button("Salvar primeiro acesso", type="primary")
+
+                if criar_admin:
+                    n_adm = nome_admin.strip()
+                    p_adm = pin_admin.strip()
+                    if not n_adm or not p_adm:
+                        st.warning("Preencha o nome e o PIN/senha.")
+                    else:
+                        try:
+                            ws_map = obter_worksheets()
+                            novo_df_prof = pd.DataFrame([{"Nome": n_adm, "PIN": p_adm}])
+                            escrever_aba_df(ws_map["prof"], ["Nome", "PIN"], novo_df_prof)
+                            carregar_dados_cached.clear()
+                            st.session_state.prof_logado = n_adm
+                            st.rerun()
+                        except Exception as e:
+                            st.error("Falha ao salvar o professor na planilha.")
+                            st.exception(e)
+        else:
+            with st.form("form_login_prof"):
+                pin = st.text_input("Digite seu PIN / senha:", type="password")
+                entrar = st.form_submit_button("Entrar", type="primary")
+
+                if entrar:
+                    pin_limpo = pin.strip()
+                    if not pin_limpo:
+                        st.warning("Digite o seu PIN / senha.")
+                    else:
+                        match = df_prof[df_prof["PIN"].astype(str).str.strip() == pin_limpo]
+                        if not match.empty:
+                            st.session_state.prof_logado = str(match.iloc[0]["Nome"]).strip()
+                            st.rerun()
+                        else:
+                            st.error("PIN ou senha inválido.")
     else:
         usuario_atual = st.session_state.prof_logado
         eh_admin = usuario_atual == ADMIN_USER
@@ -300,6 +344,7 @@ with aba_prof:
             if st.button("Sair"):
                 st.session_state.prof_logado = None
                 st.session_state.aviso_lancamento = None
+                st.session_state.msg_cadastro_prof = None
                 st.rerun()
 
         if eh_admin:
@@ -307,6 +352,9 @@ with aba_prof:
                 ["⭐ Lançar Estrelinhas", "📋 Cadastros (Apenas Prof. Sérgio)"]
             )
         else:
+            st.caption(
+                f"A aba de Cadastros é exibida apenas quando o usuário logado é **{ADMIN_USER}**."
+            )
             aba_lancar = st.container()
             aba_cadastros = None
 
@@ -383,19 +431,20 @@ with aba_prof:
                     else:
                         agora = datetime.now().strftime("%d/%m/%Y %H:%M")
                         novos_registros = []
+                        df_alunos_atual = df_alunos.copy()
 
                         for rotulo in escolhidos_rotulos:
                             ra_al = opcoes_alunos[rotulo]
-                            idx = df_alunos.index[df_alunos["RA"] == ra_al][0]
-                            saldo_antigo = int(df_alunos.at[idx, "Estrelas"])
+                            idx = df_alunos_atual.index[df_alunos_atual["RA"] == ra_al][0]
+                            saldo_antigo = int(df_alunos_atual.at[idx, "Estrelas"])
                             novo_saldo = max(0, saldo_antigo + int(qtd))
-                            df_alunos.at[idx, "Estrelas"] = novo_saldo
+                            df_alunos_atual.at[idx, "Estrelas"] = novo_saldo
 
                             novos_registros.append(
                                 {
                                     "Data": agora,
                                     "RA": ra_al,
-                                    "Aluno": df_alunos.at[idx, "Nome"],
+                                    "Aluno": df_alunos_atual.at[idx, "Nome"],
                                     "Turma": turma_lanc,
                                     "Professor": usuario_atual,
                                     "Motivo": motivo_final,
@@ -403,18 +452,20 @@ with aba_prof:
                                 }
                             )
 
-                        df_hist = pd.concat(
+                        df_hist_atual = pd.concat(
                             [df_hist, pd.DataFrame(novos_registros)], ignore_index=True
                         )
 
+                        ws_map = obter_worksheets()
                         escrever_aba_df(
-                            ws_map["alunos"], ["RA", "Nome", "Turma", "Estrelas"], df_alunos
+                            ws_map["alunos"], ["RA", "Nome", "Turma", "Estrelas"], df_alunos_atual
                         )
                         escrever_aba_df(
                             ws_map["hist"],
                             ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"],
-                            df_hist,
+                            df_hist_atual,
                         )
+                        carregar_dados_cached.clear()
 
                         st.session_state.alunos_selecionados = []
                         st.session_state.aviso_lancamento = (
@@ -459,11 +510,13 @@ with aba_prof:
                         elif t_limpo in lista_turmas:
                             st.info("Essa turma já existe.")
                         else:
-                            df_turmas = pd.concat(
+                            df_turmas_atual = pd.concat(
                                 [df_turmas, pd.DataFrame([{"Turma": t_limpo}])],
                                 ignore_index=True,
                             ).sort_values("Turma")
-                            escrever_aba_df(ws_map["turmas"], ["Turma"], df_turmas)
+                            ws_map = obter_worksheets()
+                            escrever_aba_df(ws_map["turmas"], ["Turma"], df_turmas_atual)
+                            carregar_dados_cached.clear()
                             st.success(f"Turma '{t_limpo}' cadastrada!")
                             st.rerun()
 
@@ -510,12 +563,16 @@ with aba_prof:
                                         }
                                     ]
                                 )
-                                df_alunos = pd.concat([df_alunos, novo_al], ignore_index=True)
+                                df_alunos_atual = pd.concat(
+                                    [df_alunos, novo_al], ignore_index=True
+                                )
+                                ws_map = obter_worksheets()
                                 escrever_aba_df(
                                     ws_map["alunos"],
                                     ["RA", "Nome", "Turma", "Estrelas"],
-                                    df_alunos,
+                                    df_alunos_atual,
                                 )
+                                carregar_dados_cached.clear()
                                 st.success(f"Aluno '{n_limpo}' (RA: {r_limpo}) adicionado!")
                                 st.rerun()
 
@@ -565,14 +622,16 @@ with aba_prof:
                                         ignorados += 1
 
                                 if novos:
-                                    df_alunos = pd.concat(
+                                    df_alunos_atual = pd.concat(
                                         [df_alunos, pd.DataFrame(novos)], ignore_index=True
                                     )
+                                    ws_map = obter_worksheets()
                                     escrever_aba_df(
                                         ws_map["alunos"],
                                         ["RA", "Nome", "Turma", "Estrelas"],
-                                        df_alunos,
+                                        df_alunos_atual,
                                     )
+                                    carregar_dados_cached.clear()
                                     st.success(f"{len(novos)} aluno(s) adicionado(s)!")
                                 if ignorados:
                                     st.warning(
@@ -613,11 +672,13 @@ with aba_prof:
                         elif c_limpo in lista_categorias:
                             st.info("Essa categoria já existe.")
                         else:
-                            df_cat = pd.concat(
+                            df_cat_atual = pd.concat(
                                 [df_cat, pd.DataFrame([{"Categoria": c_limpo}])],
                                 ignore_index=True,
                             )
-                            escrever_aba_df(ws_map["cat"], ["Categoria"], df_cat)
+                            ws_map = obter_worksheets()
+                            escrever_aba_df(ws_map["cat"], ["Categoria"], df_cat_atual)
+                            carregar_dados_cached.clear()
                             st.success(f"Categoria '{c_limpo}' adicionada!")
                             st.rerun()
 
@@ -627,6 +688,9 @@ with aba_prof:
 
                 # 4. PROFESSORES
                 st.subheader("4. Professores (Exclusivo Prof. Sérgio)")
+                if st.session_state.msg_cadastro_prof:
+                    st.success(st.session_state.msg_cadastro_prof)
+
                 with st.form("form_novo_prof", clear_on_submit=True):
                     p1, p2 = st.columns([2, 1])
                     with p1:
@@ -635,7 +699,7 @@ with aba_prof:
                         )
                     with p2:
                         pin_prof = st.text_input(
-                            "PIN de acesso", type="password", placeholder="Ex: 4321"
+                            "PIN / senha de acesso", type="password", placeholder="Ex: 4321"
                         )
 
                     add_prof = st.form_submit_button("Cadastrar professor")
@@ -643,25 +707,38 @@ with aba_prof:
                         np_limpo = nome_prof.strip()
                         pp_limpo = pin_prof.strip()
                         pins_existentes = (
-                            set(df_prof["PIN"].tolist()) if not df_prof.empty else set()
+                            set(df_prof["PIN"].astype(str).str.strip().tolist())
+                            if not df_prof.empty
+                            else set()
                         )
 
                         if not np_limpo or not pp_limpo:
-                            st.warning("Preencha o nome e o PIN do professor.")
+                            st.warning("Preencha o nome e o PIN / senha do professor.")
                         elif pp_limpo in pins_existentes:
                             st.error(
-                                "Esse PIN já está em uso por outro professor. Escolha outro PIN."
+                                "Esse PIN / senha já está em uso por outro professor. Escolha outro."
                             )
                         else:
-                            df_prof = pd.concat(
-                                [df_prof, pd.DataFrame([{"Nome": np_limpo, "PIN": pp_limpo}])],
-                                ignore_index=True,
-                            )
-                            escrever_aba_df(
-                                ws_map["prof"], ["Nome", "PIN"], df_prof
-                            )
-                            st.success(f"Professor '{np_limpo}' cadastrado!")
-                            st.rerun()
+                            try:
+                                df_prof_atual = pd.concat(
+                                    [
+                                        df_prof,
+                                        pd.DataFrame([{"Nome": np_limpo, "PIN": pp_limpo}]),
+                                    ],
+                                    ignore_index=True,
+                                )
+                                ws_map = obter_worksheets()
+                                escrever_aba_df(
+                                    ws_map["prof"], ["Nome", "PIN"], df_prof_atual
+                                )
+                                carregar_dados_cached.clear()
+                                st.session_state.msg_cadastro_prof = (
+                                    f"Professor '{np_limpo}' cadastrado com sucesso!"
+                                )
+                                st.rerun()
+                            except Exception as e:
+                                st.error("Erro ao salvar professor na planilha.")
+                                st.exception(e)
 
                 if not df_prof.empty:
                     st.write("**Professores cadastrados:**")
