@@ -10,7 +10,7 @@ st.set_page_config(
     layout="centered",
 )
 
-SPREADSHEET_ID = "1Gv9qqJ5jBGRyTMKOk_2iNxt_OPqkvC0k"
+SPREADSHEET_ID = "1la46YuODFqVPNIyg5-yuJGc-sJ6jooUy-7ToBW8nCs8"
 ADMIN_USER = "Prof. Sérgio"
 
 CATEGORIAS_PADRAO = [
