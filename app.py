@@ -1,4 +1,5 @@
 from datetime import datetime
+import time
 import gspread
 from google.oauth2.service_account import Credentials
 import pandas as pd
@@ -12,7 +13,8 @@ st.set_page_config(
 
 SPREADSHEET_ID = "1la46YuODFqVPNIyg5-yuJGc-sJ6jooUy-7ToBW8nCs8"
 ADMIN_USER = "Prof. Sérgio"
-TTL_TESTE_SEGUNDOS = 15
+# Em teste: 30s. Depois de validar tudo, aumente (ex.: 120 ou 300).
+TTL_ATUALIZACAO_SEGUNDOS = 30
 
 CATEGORIAS_PADRAO = [
     "Tema feito",
@@ -21,6 +23,22 @@ CATEGORIAS_PADRAO = [
     "Capricho",
     "Cooperação",
 ]
+
+HEADERS_MAP = {
+    "alunos": ["RA", "Nome", "Turma", "Estrelas"],
+    "prof": ["Nome", "PIN"],
+    "hist": ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"],
+    "turmas": ["Turma"],
+    "cat": ["Categoria"],
+}
+
+TITULO_ABA_MAP = {
+    "alunos": "Alunos",
+    "prof": "Professores",
+    "hist": "Historico",
+    "turmas": "Turmas",
+    "cat": "Categorias",
+}
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -43,22 +61,35 @@ def get_gspread_client():
     return gspread.authorize(creds)
 
 
-def get_or_create_worksheet(spreadsheet, title: str, headers: list[str]):
-    try:
-        ws = spreadsheet.worksheet(title)
-    except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=title, rows=200, cols=max(len(headers), 5))
-        ws.append_row(headers)
-        return ws
+@st.cache_resource
+def get_spreadsheet_handle(_spreadsheet_id: str):
+    client = get_gspread_client()
+    return client.open_by_key(_spreadsheet_id)
 
-    existing = ws.get_all_values()
-    if not existing:
-        ws.append_row(headers)
-    return ws
+
+@st.cache_resource
+def get_worksheets_cache(_spreadsheet_id: str):
+    sh = get_spreadsheet_handle(_spreadsheet_id)
+    existentes = {ws.title: ws for ws in sh.worksheets()}
+    resultado = {}
+
+    for chave, titulo in TITULO_ABA_MAP.items():
+        headers = HEADERS_MAP[chave]
+        if titulo in existentes:
+            ws = existentes[titulo]
+        else:
+            ws = sh.add_worksheet(title=titulo, rows=200, cols=max(len(headers), 5))
+            ws.update(range_name="A1", values=[headers])
+        resultado[chave] = ws
+
+    return resultado
 
 
 def ler_aba_df(ws, headers: list[str]) -> pd.DataFrame:
     rows = ws.get_all_values()
+    if not rows:
+        ws.update(range_name="A1", values=[headers])
+        return pd.DataFrame(columns=headers)
     if len(rows) <= 1:
         return pd.DataFrame(columns=headers)
 
@@ -91,28 +122,9 @@ def escrever_aba_df(ws, headers: list[str], df: pd.DataFrame) -> None:
     ws.update(range_name="A1", values=linhas)
 
 
-@st.cache_data(ttl=TTL_TESTE_SEGUNDOS, show_spinner="Carregando dados da planilha...")
-def carregar_dados_cached(_spreadsheet_id: str):
-    client = get_gspread_client()
-    sh = client.open_by_key(_spreadsheet_id)
-
-    ws_alunos = get_or_create_worksheet(sh, "Alunos", ["RA", "Nome", "Turma", "Estrelas"])
-    ws_prof = get_or_create_worksheet(sh, "Professores", ["Nome", "PIN"])
-    ws_hist = get_or_create_worksheet(
-        sh, "Historico", ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"]
-    )
-    ws_turmas = get_or_create_worksheet(sh, "Turmas", ["Turma"])
-    ws_cat = get_or_create_worksheet(sh, "Categorias", ["Categoria"])
-
-    df_alunos = ler_aba_df(ws_alunos, ["RA", "Nome", "Turma", "Estrelas"])
-    df_prof = ler_aba_df(ws_prof, ["Nome", "PIN"])
-    df_hist = ler_aba_df(
-        ws_hist, ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"]
-    )
-    df_turmas = ler_aba_df(ws_turmas, ["Turma"])
-    df_cat = ler_aba_df(ws_cat, ["Categoria"])
-
+def normalizar_tabelas(df_alunos, df_prof, df_hist, df_turmas, df_cat):
     if not df_alunos.empty:
+        df_alunos = df_alunos.copy()
         df_alunos["RA"] = df_alunos["RA"].astype(str).str.strip()
         df_alunos["Nome"] = df_alunos["Nome"].astype(str).str.strip()
         df_alunos["Turma"] = df_alunos["Turma"].astype(str).str.strip()
@@ -121,11 +133,13 @@ def carregar_dados_cached(_spreadsheet_id: str):
         )
 
     if not df_prof.empty:
+        df_prof = df_prof.copy()
         df_prof["Nome"] = df_prof["Nome"].astype(str).str.strip()
         df_prof["PIN"] = df_prof["PIN"].astype(str).str.strip()
         df_prof = df_prof[(df_prof["Nome"] != "") & (df_prof["PIN"] != "")].reset_index(drop=True)
 
     if not df_hist.empty:
+        df_hist = df_hist.copy()
         df_hist["RA"] = df_hist["RA"].astype(str).str.strip()
         df_hist["Quantidade"] = (
             pd.to_numeric(df_hist["Quantidade"], errors="coerce").fillna(0).astype(int)
@@ -137,7 +151,7 @@ def carregar_dados_cached(_spreadsheet_id: str):
     if not df_alunos.empty:
         turmas_set.update(df_alunos["Turma"].dropna().astype(str).str.strip().tolist())
     turmas_set.discard("")
-    df_turmas = pd.DataFrame([{"Turma": t} for t in sorted(turmas_set)])
+    df_turmas_norm = pd.DataFrame([{"Turma": t} for t in sorted(turmas_set)])
 
     cats = (
         [c for c in df_cat["Categoria"].dropna().astype(str).str.strip().tolist() if c]
@@ -146,32 +160,67 @@ def carregar_dados_cached(_spreadsheet_id: str):
     )
     if not cats:
         cats = list(CATEGORIAS_PADRAO)
-        df_cat = pd.DataFrame([{"Categoria": c} for c in cats])
-        escrever_aba_df(ws_cat, ["Categoria"], df_cat)
+        df_cat_norm = pd.DataFrame([{"Categoria": c} for c in cats])
+    else:
+        df_cat_norm = pd.DataFrame([{"Categoria": c} for c in cats])
+
+    return df_alunos, df_prof, df_hist, df_turmas_norm, df_cat_norm
+
+
+@st.cache_data(ttl=TTL_ATUALIZACAO_SEGUNDOS, show_spinner="Carregando dados da planilha...")
+def buscar_dados_planilha(_spreadsheet_id: str):
+    ws_map = get_worksheets_cache(_spreadsheet_id)
+
+    df_alunos = ler_aba_df(ws_map["alunos"], HEADERS_MAP["alunos"])
+    df_prof = ler_aba_df(ws_map["prof"], HEADERS_MAP["prof"])
+    df_hist = ler_aba_df(ws_map["hist"], HEADERS_MAP["hist"])
+    df_turmas = ler_aba_df(ws_map["turmas"], HEADERS_MAP["turmas"])
+    df_cat = ler_aba_df(ws_map["cat"], HEADERS_MAP["cat"])
+
+    df_alunos, df_prof, df_hist, df_turmas, df_cat = normalizar_tabelas(
+        df_alunos, df_prof, df_hist, df_turmas, df_cat
+    )
+
+    if df_cat.empty:
+        df_cat = pd.DataFrame([{"Categoria": c} for c in CATEGORIAS_PADRAO])
+        escrever_aba_df(ws_map["cat"], HEADERS_MAP["cat"], df_cat)
 
     return df_alunos, df_prof, df_hist, df_turmas, df_cat
 
 
-def obter_worksheets():
-    client = get_gspread_client()
-    sh = client.open_by_key(SPREADSHEET_ID)
-    return {
-        "alunos": get_or_create_worksheet(sh, "Alunos", ["RA", "Nome", "Turma", "Estrelas"]),
-        "prof": get_or_create_worksheet(sh, "Professores", ["Nome", "PIN"]),
-        "hist": get_or_create_worksheet(
-            sh, "Historico", ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"]
-        ),
-        "turmas": get_or_create_worksheet(sh, "Turmas", ["Turma"]),
-        "cat": get_or_create_worksheet(sh, "Categorias", ["Categoria"]),
-    }
+def obter_dados_atuais(forcar_atualizacao: bool = False):
+    if forcar_atualizacao:
+        buscar_dados_planilha.clear()
+        st.session_state.pop("dados_app", None)
+
+    agora_ts = time.time()
+    cache_sessao = st.session_state.get("dados_app")
+
+    if (
+        cache_sessao is not None
+        and (agora_ts - cache_sessao["ts"]) < TTL_ATUALIZACAO_SEGUNDOS
+        and not forcar_atualizacao
+    ):
+        return cache_sessao["tabelas"]
+
+    tabelas = buscar_dados_planilha(SPREADSHEET_ID)
+    st.session_state["dados_app"] = {"ts": agora_ts, "tabelas": tabelas}
+    return tabelas
+
+
+def salvar_dados_em_sessao_e_cache(df_alunos, df_prof, df_hist, df_turmas, df_cat):
+    tabelas = normalizar_tabelas(df_alunos, df_prof, df_hist, df_turmas, df_cat)
+    buscar_dados_planilha.clear()
+    st.session_state["dados_app"] = {"ts": time.time(), "tabelas": tabelas}
+    return tabelas
 
 
 try:
-    df_alunos, df_prof, df_hist, df_turmas, df_cat = carregar_dados_cached(SPREADSHEET_ID)
+    df_alunos, df_prof, df_hist, df_turmas, df_cat = obter_dados_atuais()
 except Exception as e:
     st.error(
-        "Erro ao conectar com o Google Sheets. Verifique os Secrets (`gcp_service_account`), "
-        "a cota da API ou se a planilha está compartilhada com o e-mail da Service Account."
+        "Erro ao conectar com o Google Sheets. Se foi limite por minuto (429), aguarde cerca de "
+        "30 a 60 segundos e recarregue a página."
     )
     st.exception(e)
     st.stop()
@@ -179,8 +228,16 @@ except Exception as e:
 lista_turmas = df_turmas["Turma"].tolist() if not df_turmas.empty else []
 lista_categorias = df_cat["Categoria"].tolist() if not df_cat.empty else list(CATEGORIAS_PADRAO)
 
-st.title("⭐ Quadro de Estrelinhas")
-st.caption(f"Modo de teste: cache de leitura a cada {TTL_TESTE_SEGUNDOS}s.")
+col_titulo, col_sync = st.columns([4, 1])
+with col_titulo:
+    st.title("⭐ Quadro de Estrelinhas")
+    st.caption(f"Intervalo de atualização: {TTL_ATUALIZACAO_SEGUNDOS}s.")
+with col_sync:
+    st.write("")
+    if st.button("🔄 Atualizar", help="Força leitura agora da planilha"):
+        st.session_state["dados_app"] = None
+        buscar_dados_planilha.clear()
+        st.rerun()
 
 aba_aluno, aba_prof = st.tabs(["🎓 Área do Aluno (Consulta por RA)", "🔐 Área do Professor"])
 
@@ -306,10 +363,12 @@ with aba_prof:
                         st.warning("Preencha o nome e o PIN/senha.")
                     else:
                         try:
-                            ws_map = obter_worksheets()
+                            ws_map = get_worksheets_cache(SPREADSHEET_ID)
                             novo_df_prof = pd.DataFrame([{"Nome": n_adm, "PIN": p_adm}])
-                            escrever_aba_df(ws_map["prof"], ["Nome", "PIN"], novo_df_prof)
-                            carregar_dados_cached.clear()
+                            escrever_aba_df(ws_map["prof"], HEADERS_MAP["prof"], novo_df_prof)
+                            salvar_dados_em_sessao_e_cache(
+                                df_alunos, novo_df_prof, df_hist, df_turmas, df_cat
+                            )
                             st.session_state.prof_logado = n_adm
                             st.rerun()
                         except Exception as e:
@@ -456,16 +515,16 @@ with aba_prof:
                             [df_hist, pd.DataFrame(novos_registros)], ignore_index=True
                         )
 
-                        ws_map = obter_worksheets()
+                        ws_map = get_worksheets_cache(SPREADSHEET_ID)
                         escrever_aba_df(
-                            ws_map["alunos"], ["RA", "Nome", "Turma", "Estrelas"], df_alunos_atual
+                            ws_map["alunos"], HEADERS_MAP["alunos"], df_alunos_atual
                         )
                         escrever_aba_df(
-                            ws_map["hist"],
-                            ["Data", "RA", "Aluno", "Turma", "Professor", "Motivo", "Quantidade"],
-                            df_hist_atual,
+                            ws_map["hist"], HEADERS_MAP["hist"], df_hist_atual
                         )
-                        carregar_dados_cached.clear()
+                        salvar_dados_em_sessao_e_cache(
+                            df_alunos_atual, df_prof, df_hist_atual, df_turmas, df_cat
+                        )
 
                         st.session_state.alunos_selecionados = []
                         st.session_state.aviso_lancamento = (
@@ -514,9 +573,13 @@ with aba_prof:
                                 [df_turmas, pd.DataFrame([{"Turma": t_limpo}])],
                                 ignore_index=True,
                             ).sort_values("Turma")
-                            ws_map = obter_worksheets()
-                            escrever_aba_df(ws_map["turmas"], ["Turma"], df_turmas_atual)
-                            carregar_dados_cached.clear()
+                            ws_map = get_worksheets_cache(SPREADSHEET_ID)
+                            escrever_aba_df(
+                                ws_map["turmas"], HEADERS_MAP["turmas"], df_turmas_atual
+                            )
+                            salvar_dados_em_sessao_e_cache(
+                                df_alunos, df_prof, df_hist, df_turmas_atual, df_cat
+                            )
                             st.success(f"Turma '{t_limpo}' cadastrada!")
                             st.rerun()
 
@@ -566,13 +629,13 @@ with aba_prof:
                                 df_alunos_atual = pd.concat(
                                     [df_alunos, novo_al], ignore_index=True
                                 )
-                                ws_map = obter_worksheets()
+                                ws_map = get_worksheets_cache(SPREADSHEET_ID)
                                 escrever_aba_df(
-                                    ws_map["alunos"],
-                                    ["RA", "Nome", "Turma", "Estrelas"],
-                                    df_alunos_atual,
+                                    ws_map["alunos"], HEADERS_MAP["alunos"], df_alunos_atual
                                 )
-                                carregar_dados_cached.clear()
+                                salvar_dados_em_sessao_e_cache(
+                                    df_alunos_atual, df_prof, df_hist, df_turmas, df_cat
+                                )
                                 st.success(f"Aluno '{n_limpo}' (RA: {r_limpo}) adicionado!")
                                 st.rerun()
 
@@ -625,13 +688,13 @@ with aba_prof:
                                     df_alunos_atual = pd.concat(
                                         [df_alunos, pd.DataFrame(novos)], ignore_index=True
                                     )
-                                    ws_map = obter_worksheets()
+                                    ws_map = get_worksheets_cache(SPREADSHEET_ID)
                                     escrever_aba_df(
-                                        ws_map["alunos"],
-                                        ["RA", "Nome", "Turma", "Estrelas"],
-                                        df_alunos_atual,
+                                        ws_map["alunos"], HEADERS_MAP["alunos"], df_alunos_atual
                                     )
-                                    carregar_dados_cached.clear()
+                                    salvar_dados_em_sessao_e_cache(
+                                        df_alunos_atual, df_prof, df_hist, df_turmas, df_cat
+                                    )
                                     st.success(f"{len(novos)} aluno(s) adicionado(s)!")
                                 if ignorados:
                                     st.warning(
@@ -676,9 +739,11 @@ with aba_prof:
                                 [df_cat, pd.DataFrame([{"Categoria": c_limpo}])],
                                 ignore_index=True,
                             )
-                            ws_map = obter_worksheets()
-                            escrever_aba_df(ws_map["cat"], ["Categoria"], df_cat_atual)
-                            carregar_dados_cached.clear()
+                            ws_map = get_worksheets_cache(SPREADSHEET_ID)
+                            escrever_aba_df(ws_map["cat"], HEADERS_MAP["cat"], df_cat_atual)
+                            salvar_dados_em_sessao_e_cache(
+                                df_alunos, df_prof, df_hist, df_turmas, df_cat_atual
+                            )
                             st.success(f"Categoria '{c_limpo}' adicionada!")
                             st.rerun()
 
@@ -695,7 +760,7 @@ with aba_prof:
                     p1, p2 = st.columns([2, 1])
                     with p1:
                         nome_prof = st.text_input(
-                            "Nome do professor", placeholder="Ex: Prof. Carlos"
+                            "Nome do professor", placeholder="Ex: André"
                         )
                     with p2:
                         pin_prof = st.text_input(
@@ -727,11 +792,13 @@ with aba_prof:
                                     ],
                                     ignore_index=True,
                                 )
-                                ws_map = obter_worksheets()
+                                ws_map = get_worksheets_cache(SPREADSHEET_ID)
                                 escrever_aba_df(
-                                    ws_map["prof"], ["Nome", "PIN"], df_prof_atual
+                                    ws_map["prof"], HEADERS_MAP["prof"], df_prof_atual
                                 )
-                                carregar_dados_cached.clear()
+                                salvar_dados_em_sessao_e_cache(
+                                    df_alunos, df_prof_atual, df_hist, df_turmas, df_cat
+                                )
                                 st.session_state.msg_cadastro_prof = (
                                     f"Professor '{np_limpo}' cadastrado com sucesso!"
                                 )
